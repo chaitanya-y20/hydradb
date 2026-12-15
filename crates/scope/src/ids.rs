@@ -25,6 +25,24 @@ pub fn validate_component(component: &'static str, value: &str) -> ScopeResult<(
     Ok(())
 }
 
+/// The rule for a component that names a directory in the store path.
+///
+/// [`GraphScope::scoped_store_path`] joins each component as a literal segment,
+/// and the file system resolves `.` and `..` when it opens that path: a scope of
+/// `acme/..` would name the directory that `acme` names, and a graph id of `..`
+/// would climb out of the graph directory. Both are refused here rather than
+/// left to the storage layer, which sees only a string. Dots inside a name stay
+/// legal, so `acme.v1` is unchanged.
+fn validate_path_component(component: &'static str, value: &str) -> ScopeResult<()> {
+    if value == "." || value == ".." {
+        return Err(ScopeError::InvalidKeyComponent {
+            component,
+            value: value.to_string(),
+        });
+    }
+    validate_component(component, value)
+}
+
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
@@ -33,7 +51,7 @@ pub struct NamespaceId(String);
 impl NamespaceId {
     pub fn new(value: impl Into<String>) -> ScopeResult<Self> {
         let value = value.into();
-        validate_component("namespace_id", &value)?;
+        validate_path_component("namespace_id", &value)?;
         Ok(Self(value))
     }
 
@@ -91,7 +109,7 @@ pub struct GraphId(String);
 impl GraphId {
     pub fn new(value: impl Into<String>) -> ScopeResult<Self> {
         let value = value.into();
-        validate_component("graph_id", &value)?;
+        validate_path_component("graph_id", &value)?;
         Ok(Self(value))
     }
 
@@ -285,5 +303,43 @@ impl Default for GraphScope {
 impl Display for GraphScope {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}/graphs/{}", self.namespace, self.graph_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_a_relative_path_component() {
+        for raw in [".", ".."] {
+            assert!(NamespaceId::new(raw).is_err(), "{raw} should be refused as a namespace");
+            assert!(GraphId::new(raw).is_err(), "{raw} should be refused as a graph id");
+            assert!(NamespacePath::parse(raw).is_err(), "{raw} should be refused as a namespace path");
+        }
+    }
+
+    #[test]
+    fn refuses_a_parent_reference_inside_a_namespace_path() {
+        assert!(NamespacePath::parse("acme/..").is_err());
+        assert!(NamespacePath::parse("../acme").is_err());
+        assert!(NamespacePath::parse("acme/../other").is_err());
+    }
+
+    /// A store path is built by joining each component as a literal segment, so
+    /// `acme/..` and `acme` are different scopes that would name one directory.
+    #[test]
+    fn a_parent_reference_cannot_alias_another_tenants_store() {
+        let acme = GraphScope::new(NamespacePath::parse("acme").expect("acme"), GraphId::new("g").expect("g"));
+        assert_eq!(acme.scoped_store_path("/data"), "/data/namespaces/acme/graphs/g");
+        assert!(NamespacePath::parse("acme/..").is_err());
+    }
+
+    #[test]
+    fn accepts_dots_inside_a_name() {
+        assert_eq!(NamespaceId::new("acme.v1").expect("acme.v1").as_str(), "acme.v1");
+        assert!(GraphId::new("graph.v1").is_ok());
+        assert!(NamespacePath::parse("acme.v1/team.a").is_ok());
+        assert_eq!(NamespaceId::new("...").expect("...").as_str(), "...");
     }
 }
