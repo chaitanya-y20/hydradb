@@ -75,8 +75,14 @@ impl ObjectStoreGraphScopeDirectory {
         let mut objects = self.object_store.list(Some(&prefix));
         let mut scopes = Vec::new();
         while let Some(metadata) = objects.next().await.transpose()? {
-            let scope = self.scope_from_marker_path(metadata.location.as_ref())?;
-            self.validate_scope(&scope)?;
+            let location = metadata.location.as_ref();
+            let Some(scope) = readable(location, self.scope_from_marker_path(location)) else {
+                continue;
+            };
+            if let Err(error) = self.validate_scope(&scope) {
+                skipped(location, &error);
+                continue;
+            }
             scopes.push(scope);
         }
         scopes.sort();
@@ -106,8 +112,14 @@ impl ObjectStoreGraphScopeDirectory {
         let mut objects = self.object_store.list(Some(&prefix));
         let mut changes = Vec::new();
         while let Some(metadata) = objects.next().await.transpose()? {
-            let (scope, cell_id, sequence) = self.change_from_path(metadata.location.as_ref())?;
-            self.validate_scope(&scope)?;
+            let location = metadata.location.as_ref();
+            let Some((scope, cell_id, sequence)) = readable(location, self.change_from_path(location)) else {
+                continue;
+            };
+            if let Err(error) = self.validate_scope(&scope) {
+                skipped(location, &error);
+                continue;
+            }
             changes.push(GraphScopeChange {
                 scope,
                 location: metadata.location,
@@ -160,8 +172,14 @@ impl ObjectStoreGraphScopeDirectory {
         let mut objects = self.object_store.list(Some(&prefix));
         let mut requests = Vec::new();
         while let Some(metadata) = objects.next().await.transpose()? {
-            let (scope, cell_id) = self.planner_statistics_request_from_path(metadata.location.as_ref())?;
-            self.validate_scope(&scope)?;
+            let location = metadata.location.as_ref();
+            let Some((scope, cell_id)) = readable(location, self.planner_statistics_request_from_path(location)) else {
+                continue;
+            };
+            if let Err(error) = self.validate_scope(&scope) {
+                skipped(location, &error);
+                continue;
+            }
             requests.push(PlannerStatisticsRequest {
                 scope,
                 cell_id,
@@ -444,6 +462,27 @@ impl ObjectStoreGraphScopeDirectory {
     }
 }
 
+/// One object the listing cannot read back is skipped, not fatal: the registry
+/// is a single namespace shared by every tenant, and a listing that fails on
+/// one object stops discovery for all of them. `register`, `notify_changed` and
+/// `request_planner_statistics` build keys from the scope's components and
+/// `Path::from` percent-encodes a component of `.` or `..`, which reads back as
+/// a component no `NamespaceId` accepts, so a key that cannot be re-read is a
+/// state the reader has to survive rather than a reason to return nothing.
+fn readable<T>(location: &str, parsed: Result<T>) -> Option<T> {
+    match parsed {
+        Ok(value) => Some(value),
+        Err(error) => {
+            skipped(location, &error);
+            None
+        }
+    }
+}
+
+fn skipped(location: &str, error: &GraphError) {
+    tracing::warn!(%location, %error, "skipping an unreadable scope registry object");
+}
+
 fn decode_covered_sequence(location: &str, value: &[u8]) -> Result<u64> {
     if value.len() > MAX_SCOPE_CHANGE_ACK_BYTES {
         return Err(GraphError::CorruptValue {
@@ -517,5 +556,117 @@ fn path_from_base(base_path: &str, suffix: &str) -> Path {
         Path::from(suffix)
     } else {
         Path::from(format!("{base_path}/{suffix}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slatedb::object_store::memory::InMemory;
+
+    fn directory(store: Arc<dyn ObjectStore>) -> ObjectStoreGraphScopeDirectory {
+        ObjectStoreGraphScopeDirectory::new(
+            "data",
+            NamespacePath::root(NamespaceId::new("default").expect("default")),
+            GraphId::new("default").expect("default"),
+            store,
+        )
+    }
+
+    fn store() -> Arc<dyn ObjectStore> {
+        Arc::new(InMemory::new())
+    }
+
+    /// A scope whose component is `..` used to be accepted, and `Path::from`
+    /// rewrote the key segment to `%2E%2E`, which reads back as no component at
+    /// all. This is that object, written the way the old writer wrote it.
+    async fn poison(store: &Arc<dyn ObjectStore>, prefix: Path, tail: &str) {
+        let location = Path::from(format!("{prefix}/acme/../{tail}"));
+        assert!(
+            location.as_ref().contains("%2E%2E"),
+            "the key must carry the encoded segment, got {location}"
+        );
+        store
+            .put(&location, Bytes::from_static(b"poison").into())
+            .await
+            .expect("poison put");
+    }
+
+    #[tokio::test]
+    async fn a_registered_scope_lists_back() {
+        let directory = directory(store());
+        let scope = GraphScope::new(
+            NamespacePath::parse("acme/team").expect("acme/team"),
+            GraphId::new("default").expect("default"),
+        );
+        directory.register(&scope).await.expect("register");
+        assert_eq!(directory.list().await.expect("list"), vec![scope]);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_marker_does_not_hide_every_scope() {
+        let store = store();
+        let directory = directory(Arc::clone(&store));
+        let scope = GraphScope::new(
+            NamespacePath::parse("acme").expect("acme"),
+            GraphId::new("default").expect("default"),
+        );
+        directory.register(&scope).await.expect("register");
+        poison(&store, directory.registry_prefix(), SCOPE_MARKER_NAME).await;
+
+        assert_eq!(
+            directory.list().await.expect("one unreadable marker must not fail the listing"),
+            vec![scope]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_change_does_not_hide_every_change() {
+        let store = store();
+        let directory = directory(Arc::clone(&store));
+        let scope = GraphScope::new(
+            NamespacePath::parse("acme").expect("acme"),
+            GraphId::new("default").expect("default"),
+        );
+        directory.notify_changed(&scope, "cell-0", 7).await.expect("notify_changed");
+        poison(
+            &store,
+            directory.change_prefix(),
+            &format!(
+                "{SCOPE_CHANGE_SEQUENCE_PREFIX}.{}.{number:020}.{id}",
+                hex_encode(b"cell-0"),
+                id = Ulid::new(),
+                number = 1
+            ),
+        )
+        .await;
+
+        let changes = directory
+            .list_changes()
+            .await
+            .expect("one unreadable change must not fail the listing");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].scope, scope);
+        assert_eq!(changes[0].sequence, Some(7));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_request_does_not_hide_every_request() {
+        let store = store();
+        let directory = directory(Arc::clone(&store));
+        let scope = GraphScope::new(
+            NamespacePath::parse("acme").expect("acme"),
+            GraphId::new("default").expect("default"),
+        );
+        directory.request_planner_statistics(&scope, "cell-0").await.expect("request");
+        poison(&store, directory.planner_statistics_request_prefix(), &hex_encode(b"cell-0")).await;
+
+        let requests = directory
+            .list_planner_statistics_requests()
+            .await
+            .expect("one unreadable request must not fail the listing");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].scope, scope);
+        assert_eq!(requests[0].cell_id, "cell-0");
     }
 }
